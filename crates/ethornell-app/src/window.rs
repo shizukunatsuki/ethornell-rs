@@ -1050,7 +1050,6 @@ fn fitted_window_size(game: (u32, u32), screen: Option<(f64, f64)>) -> (f64, f64
 #[cfg(test)]
 mod fitted_window_tests {
     use super::fitted_window_size;
-    use winit::keyboard::KeyCode;
 
     #[test]
     fn the_window_takes_the_game_size_when_it_fits() {
@@ -1070,46 +1069,6 @@ mod fitted_window_tests {
         );
     }
 
-    #[test]
-    fn paste_shortcut_uses_command_on_mac_and_control_elsewhere() {
-        #[cfg(target_os = "macos")]
-        {
-            use winit::keyboard::ModifiersState;
-            assert!(super::is_paste_shortcut(
-                KeyCode::KeyV,
-                ModifiersState::META
-            ));
-            // Ctrl+V is accepted on macOS too, matching Windows habits.
-            assert!(super::is_paste_shortcut(
-                KeyCode::KeyV,
-                ModifiersState::CONTROL
-            ));
-            assert!(!super::is_paste_shortcut(
-                KeyCode::KeyV,
-                ModifiersState::META | ModifiersState::ALT
-            ));
-            assert!(!super::is_paste_shortcut(
-                KeyCode::KeyC,
-                ModifiersState::META
-            ));
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            use winit::keyboard::ModifiersState;
-            assert!(super::is_paste_shortcut(
-                KeyCode::KeyV,
-                ModifiersState::CONTROL
-            ));
-            assert!(!super::is_paste_shortcut(
-                KeyCode::KeyV,
-                ModifiersState::META
-            ));
-            assert!(!super::is_paste_shortcut(
-                KeyCode::KeyV,
-                ModifiersState::CONTROL | ModifiersState::ALT
-            ));
-        }
-    }
 }
 
 impl Drop for WindowApp {
@@ -1201,6 +1160,7 @@ mod tests {
     use super::{TRACKPAD_POINTS_PER_NOTCH, TrackpadScroll};
     use std::time::{Duration, Instant};
     use winit::event::TouchPhase;
+    use winit::keyboard::KeyCode;
 
     #[cfg(target_os = "macos")]
     #[test]
@@ -1245,4 +1205,44 @@ mod tests {
         );
     }
 
+    #[test]
+    fn paste_shortcut_uses_command_on_mac_and_control_elsewhere() {
+        #[cfg(target_os = "macos")]
+        {
+            use winit::keyboard::ModifiersState;
+            assert!(super::is_paste_shortcut(
+                KeyCode::KeyV,
+                ModifiersState::META
+            ));
+            // Ctrl+V is accepted on macOS too, matching Windows habits.
+            assert!(super::is_paste_shortcut(
+                KeyCode::KeyV,
+                ModifiersState::CONTROL
+            ));
+            assert!(!super::is_paste_shortcut(
+                KeyCode::KeyV,
+                ModifiersState::META | ModifiersState::ALT
+            ));
+            assert!(!super::is_paste_shortcut(
+                KeyCode::KeyC,
+                ModifiersState::META
+            ));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            use winit::keyboard::ModifiersState;
+            assert!(super::is_paste_shortcut(
+                KeyCode::KeyV,
+                ModifiersState::CONTROL
+            ));
+            assert!(!super::is_paste_shortcut(
+                KeyCode::KeyV,
+                ModifiersState::META
+            ));
+            assert!(!super::is_paste_shortcut(
+                KeyCode::KeyV,
+                ModifiersState::CONTROL | ModifiersState::ALT
+            ));
+        }
+    }
 }
