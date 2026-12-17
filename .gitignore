@@ -26,6 +26,7 @@ rustc-ice-*.txt
 out/
 reverse/
 testcase/
+test-games/
 pack_source.sh
 docs/
 
