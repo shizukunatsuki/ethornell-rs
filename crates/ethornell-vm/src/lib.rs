@@ -1224,7 +1224,8 @@ pub trait GraphApi {
     }
     fn register_decoded_graph_bitmap(&mut self,_bitmap:i32,_bytes:&[u8],_namespace:Option<&str>,_name:Option<&str>,_bg_store:bool) -> i32 {1}
 
-    /// 1.687 Graph92:94: peek/drain line-height DWORDs by layout token.
+    /// Graph92:94 (Modern, ModernFused and HaremKingdom): peek/drain
+    /// line-height DWORDs by layout token.
     fn text_line_height_record(&mut self, _token:i32, _drain:bool) -> Vec<i32> { Vec::new() }
     /// 1.687 Graph91:BD: configure one EEx item's natural-cubic path.
     fn configure_icon_path(&mut self, _args:[i32;10], _points:&[[i32;4]]) -> VmResult<i32> {
@@ -10193,11 +10194,16 @@ impl Vm {
                         self.clear_shadow_values(destination, packed.len());
                     }
                     self.write_int(required_destination, 2, output)?;
-                    // Triple Pairing x64: 1400EBDF0 -> 1400BA1C0 returns
-                    // status 0 on both successful passes, not size_out.
-                    // anmdef._bp tests this before loading the definitions.
+                    // Modern 1.680 (anmdef._bp) and the 1.685+ x64 profile
+                    // expect status 0 on both successful passes, not the
+                    // size_out register. anmdef branches to its cleanup on a
+                    // nonzero result, so a nonzero return silently leaves the
+                    // animation-definition tables empty (no character sprites).
                     // Preserve the older 1.610/1.622 return-register ABI.
-                    Value::Int(if self.native_abi_profile == NativeAbiProfile::ModernFused {
+                    Value::Int(if matches!(
+                        self.native_abi_profile,
+                        NativeAbiProfile::Modern | NativeAbiProfile::ModernFused
+                    ) {
                         0
                     } else {
                         required_destination as i32
@@ -14970,17 +14976,19 @@ mod tests {
             assert_eq!(vm.stack.pop(), Some(Value::Int(0x100)));
             assert_eq!(vm.read_int(0x100, 2).unwrap(), 0);
         }
-        vm.set_native_abi_profile(super::NativeAbiProfile::ModernFused);
-        for destination in [0, 0x200] {
-            vm.stack = vec![Value::Int(77), Value::Ptr(destination), Value::Ptr(0x100), Value::Str("animation.arc".into())];
-            vm.dispatch(&op, &mut api).unwrap();
-            assert_eq!(vm.stack, [Value::Int(77), Value::Int(0)]);
-            assert_eq!(vm.read_int(0x100, 2).unwrap(), if destination == 0 { packed.len() as u32 } else { 2 });
-            assert_eq!(&vm.memory[0x200..0x200 + packed.len()], packed);
-            vm.stack = vec![Value::Ptr(destination), Value::Ptr(0x100), Value::Str("absent.arc".into())];
-            vm.dispatch(&op, &mut api).unwrap();
-            assert_eq!(vm.stack, [Value::Int(1)]);
-            assert_eq!(vm.read_int(0x100, 2).unwrap(), if destination == 0 { packed.len() as u32 } else { 2 });
+        for profile in [super::NativeAbiProfile::Modern, super::NativeAbiProfile::ModernFused] {
+            vm.set_native_abi_profile(profile);
+            for destination in [0, 0x200] {
+                vm.stack = vec![Value::Int(77), Value::Ptr(destination), Value::Ptr(0x100), Value::Str("animation.arc".into())];
+                vm.dispatch(&op, &mut api).unwrap();
+                assert_eq!(vm.stack, [Value::Int(77), Value::Int(0)]);
+                assert_eq!(vm.read_int(0x100, 2).unwrap(), if destination == 0 { packed.len() as u32 } else { 2 });
+                assert_eq!(&vm.memory[0x200..0x200 + packed.len()], packed);
+                vm.stack = vec![Value::Ptr(destination), Value::Ptr(0x100), Value::Str("absent.arc".into())];
+                vm.dispatch(&op, &mut api).unwrap();
+                assert_eq!(vm.stack, [Value::Int(1)]);
+                assert_eq!(vm.read_int(0x100, 2).unwrap(), if destination == 0 { packed.len() as u32 } else { 2 });
+            }
         }
     }
 
@@ -18125,6 +18133,20 @@ mod tests {
             assert_eq!(vm.stack, [Value::Int(123), Value::Int(accepted)]);
             assert_eq!(vm.system81_shared.lock().unwrap().graph91_resource_mode, active);
         }
+    }
+
+    #[test]
+    fn modern_profile_dispatches_graph_line_height_record() {
+        let mut vm = Vm::new();
+        vm.set_native_abi_profile(super::NativeAbiProfile::Modern);
+        assert_eq!(vm.effective_arg_count(0x92, 0x94), Some(2));
+        assert_eq!(vm.effective_output_count(0x92, 0x94), 1);
+        assert!(vm.effective_strict_support(super::NativeOpcode { group: 0x92, id: 0x94 }));
+        vm.stack = vec![Value::Int(0), Value::Int(7)];
+        let graph = test_instruction(0, 0x92, "grp3", vec![0x92, 0x94], Vec::new());
+        vm.dispatch(&graph, &mut TraceApi).unwrap();
+        // Unknown token: the host returns no values, so the count is zero.
+        assert_eq!(vm.stack, [Value::Int(0)]);
     }
 
     #[test]
