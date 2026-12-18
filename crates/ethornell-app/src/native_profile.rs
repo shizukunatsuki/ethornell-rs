@@ -2,6 +2,8 @@
 //! Allocation sizes, SE bank bounds and BP pointer tags are independent.
 use super::*;
 
+const EXECUTABLE_INSPECTION_BUDGET: u64 = 64 * 1024 * 1024;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Capabilities {
     version: NativeVersion,
@@ -10,6 +12,7 @@ struct Capabilities {
     display_modes: Option<[(i32,i32);16]>,
     modern_tags: bool,
     fused_bp: bool,
+    legacy_dispatch_with_bp76: bool,
     legacy_graph_extensions: bool,
     legacy_utf8_strings: bool,
 }
@@ -125,6 +128,19 @@ impl NativeVersion {
             return Err(unsupported("fused dispatch conflicts with declared compatibility"));
         }
         Ok(fused)
+    }
+
+    fn identifies_wrapped_legacy_dispatch(self, table: &[u64]) -> bool {
+        // The audited 32-bit 1.663.3 runtime uses the legacy frame tag
+        // with BP76 present. Its wrapper leaves the dispatch table intact
+        // even when the opcode bodies cannot be read on disk.
+        self.engine == Some([1, 663, 3, 0])
+            && self.compatibility == Some([1, 72])
+            && table[0x76] != 0
+            && table[0x77] != 0
+            && [0xd4, 0xe2, 0xf4, 0xfa, 0xfb]
+                .into_iter()
+                .all(|opcode| table[opcode] == 0)
     }
 }
 
@@ -443,9 +459,9 @@ fn inspect_image(bytes: &[u8]) -> Result<InspectOutcome> {
 }
 
 fn inspect_layout(pe: pelite::PeFile<'_>, version: NativeVersion) -> Result<InspectOutcome> {
-    let (base, width) = match pe.optional_header() {
-        pelite::Wrap::T32(h) => (u64::from(h.ImageBase), 4),
-        pelite::Wrap::T64(h) => (h.ImageBase, 8),
+    let (base, width, entrypoint) = match pe.optional_header() {
+        pelite::Wrap::T32(h) => (u64::from(h.ImageBase), 4, h.AddressOfEntryPoint),
+        pelite::Wrap::T64(h) => (h.ImageBase, 8, h.AddressOfEntryPoint),
     };
     let exe = Executable { pe, base, width };
     let tables = exe.tables(
@@ -453,13 +469,18 @@ fn inspect_layout(pe: pelite::PeFile<'_>, version: NativeVersion) -> Result<Insp
             0, 1, 2, 4, 5, 6, 8, 9, 10, 11, 12, 16, 17, 20, 21, 22, 23, 128, 144, 145, 146,
             160, 176, 192, 255,
         ],
-        &[7, 0x3d, 0x41, 0x72, 0x76],
+        &[7, 0x3d, 0x41, 0x72],
     );
     // Early 1.69 (KiraKira table 484490) predates the 81 dispatcher.
     // Later compatibility-declaring builds still require that dispatcher.
-    let tables: Vec<_> = tables.into_iter().filter(|t|
-        version.compatibility.is_none() || exe.code(t[0x81]).is_some()).collect();
-    let mut tags = tables.iter().filter_map(|table| {
+    let tables: Vec<_> = tables
+        .into_iter()
+        .filter(|table| {
+            (version.compatibility.is_none() || exe.code(table[0x81]).is_some())
+                && (table[0x76] == 0 || exe.code(table[0x76]).is_some())
+        })
+        .collect();
+    let mut layouts = tables.iter().filter_map(|table| {
         let code = exe.code(table[4])?;
         let code = &code[..code.len().min(40)];
         // Native BP04: OR EAX,08000000/20000000, or BTS EAX,29 on x64.
@@ -472,17 +493,31 @@ fn inspect_layout(pe: pelite::PeFile<'_>, version: NativeVersion) -> Result<Insp
                 && code.windows(5).any(|s| s == [0x0d, 0, 0, 0, 0x12]));
         let modern = code.windows(5).any(|s| s == [0x0d, 0, 0, 0, 0x20])
             || code.windows(4).any(|s| s == [0x0f, 0xba, 0xe8, 29]);
-        (old != modern).then_some(modern)
+        (old != modern).then_some((modern, table[0x76] != 0))
     });
-    let Some(modern_tags) = tags.next() else {
+    let pointer_layout = layouts.next().or_else(|| {
+        let [table] = tables.as_slice() else { return None };
+        let wrapped_x86 = width == 4
+            && pe.section_headers().iter().any(|section| {
+                section.Name == *b".bind\0\0\0"
+                    && entrypoint.checked_sub(section.VirtualAddress)
+                        .is_some_and(|offset| offset < section.SizeOfRawData)
+            });
+        (wrapped_x86 && version.identifies_wrapped_legacy_dispatch(table))
+            .then_some((false, true))
+    });
+    let Some((modern_tags, mut has_bp76)) = pointer_layout else {
         return Ok(InspectOutcome::MissingDispatchLayout {
             version,
             error: unsupported("unrecognized BP pointer layout"),
             display_modes: exe.display_modes(),
         });
     };
-    if tags.any(|other| other != modern_tags) {
-        return Err(unsupported("conflicting BP pointer layouts"));
+    for (modern, has_handler) in layouts {
+        if modern != modern_tags {
+            return Err(unsupported("conflicting BP pointer layouts"));
+        }
+        has_bp76 |= has_handler;
     }
     let sound_tables = exe.tables(
         &[
@@ -511,6 +546,7 @@ fn inspect_layout(pe: pelite::PeFile<'_>, version: NativeVersion) -> Result<Insp
         display_modes: exe.display_modes(),
         modern_tags,
         fused_bp,
+        legacy_dispatch_with_bp76: !modern_tags && has_bp76,
         legacy_graph_extensions: exe.legacy_graph_extensions(),
         legacy_utf8_strings: exe.legacy_utf8_strings(),
     }))
@@ -633,7 +669,56 @@ where
 
 pub(super) enum ProfileInspection {
     Confirmed,
+    LegacyDispatch(LegacyDispatch),
     Unavailable(Option<EthornellError>),
+}
+
+pub(super) struct LegacyDispatch {
+    regions: Option<(u32, u32)>,
+    sound: Option<usize>,
+}
+
+impl LegacyDispatch {
+    pub(super) fn apply(&self, profile: &mut NativeRuntimeProfile) {
+        profile.modern_pointer_tags = false;
+        if let Some((code, data)) = self.regions {
+            profile.main_code_bytes = code;
+            profile.main_data_bytes = data;
+        }
+        if let Some(channels) = self.sound {
+            profile.se_channels = channels;
+        }
+    }
+}
+
+pub(super) fn is_runtime_executable(root: &std::path::Path, name: &str) -> bool {
+    let policy = file_policy::active();
+    read_executable(root, policy.as_ref(), name, EXECUTABLE_INSPECTION_BUDGET).is_some_and(|bytes| {
+        matches!(
+            inspect_outcome(&bytes),
+            Ok(InspectOutcome::Detected(_) | InspectOutcome::MissingDispatchLayout { .. })
+        )
+    })
+}
+
+fn read_executable(
+    root: &std::path::Path,
+    policy: Option<&file_policy::FilePolicy>,
+    name: &str,
+    remaining: u64,
+) -> Option<Vec<u8>> {
+    if let Some(policy) = policy {
+        return policy.read_resource(&format!("bgi-resource/{name}"), remaining).ok();
+    }
+    use std::io::Read;
+    let file = std::fs::File::open(root.join(name)).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > remaining {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(remaining + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= remaining).then_some(bytes)
 }
 
 pub(super) fn apply(
@@ -663,29 +748,10 @@ pub(super) fn apply(
             || name == "bgiforinstalling.exe")
     });
     names.sort();
-    let mut remaining = 64 * 1024 * 1024u64;
+    let mut remaining = EXECUTABLE_INSPECTION_BUDGET;
     let detected = resolve_capabilities(names, |name| {
-        let bytes = if let Some(policy) = &policy {
-            policy
-                .read_resource(&format!("bgi-resource/{name}"), remaining)
-                .ok()
-        } else {
-            let path = manager.archives().root.join(name);
-            use std::io::Read;
-            std::fs::File::open(path).ok().and_then(|file| {
-                if !file
-                    .metadata()
-                    .ok()
-                    .is_some_and(|m| m.is_file() && m.len() <= remaining)
-                {
-                    return None;
-                }
-                let mut bytes = Vec::new();
-                file.take(remaining + 1).read_to_end(&mut bytes).ok()?;
-                (bytes.len() as u64 <= remaining).then_some(bytes)
-            })
-        };
-        let Some(bytes) = bytes else {
+        let Some(bytes) = read_executable(&manager.archives().root, policy.as_ref(), name, remaining)
+        else {
             return Ok(InspectOutcome::Ignored);
         };
         remaining = remaining.saturating_sub(bytes.len() as u64);
@@ -714,6 +780,16 @@ pub(super) fn apply(
             "BGI Compatibility not declared; using executable dispatch-layout evidence"
         );
     }
+    profile.display_modes = caps.display_modes;
+    tracing::info!(?caps, "read native runtime configuration");
+    if caps.legacy_dispatch_with_bp76 {
+        // The extended dispatch retains the old pointer layout. Its opcode
+        // table alone does not establish the native call contracts.
+        return Ok(ProfileInspection::LegacyDispatch(LegacyDispatch {
+            regions: caps.regions,
+            sound: caps.sound,
+        }));
+    }
     if let Some((code, data)) = caps.regions {
         profile.main_code_bytes = code;
         profile.main_data_bytes = data;
@@ -722,7 +798,6 @@ pub(super) fn apply(
         profile.se_channels = channels;
     }
     profile.modern_pointer_tags = caps.modern_tags;
-    profile.display_modes = caps.display_modes;
     if caps.legacy_graph_extensions && profile.abi == ethornell_vm::NativeAbiProfile::Tayutama {
         profile.abi = ethornell_vm::NativeAbiProfile::Anipani;
     }
@@ -733,7 +808,6 @@ pub(super) fn apply(
         profile.abi = if caps.fused_bp { ethornell_vm::NativeAbiProfile::ModernFused } else { ethornell_vm::NativeAbiProfile::Modern };
         profile.modern_gradient_blur = true;
     }
-    tracing::info!(?caps, "read native runtime configuration");
     Ok(ProfileInspection::Confirmed)
 }
 
@@ -745,6 +819,22 @@ mod tests {
     fn rejects_non_pe_and_truncated_executables() {
         assert!(inspect(b"MZ").unwrap().is_none());
         assert!(inspect(&[0; 1024]).unwrap().is_none());
+    }
+
+    #[test]
+    fn wrapped_legacy_dispatch_needs_version_and_table_evidence() {
+        let version = NativeVersion::read(
+            None,
+            Some("Version : 1.663.3 - Compatibility : 1.72"),
+        ).unwrap();
+        let mut table = [0; 256];
+        table[0x76] = 1;
+        assert!(!version.identifies_wrapped_legacy_dispatch(&table));
+        table[0x77] = 1;
+        assert!(version.identifies_wrapped_legacy_dispatch(&table));
+        assert!(!NativeVersion::default().identifies_wrapped_legacy_dispatch(&table));
+        table[0xe2] = 1;
+        assert!(!version.identifies_wrapped_legacy_dispatch(&table));
     }
 
     #[test]
@@ -764,6 +854,7 @@ mod tests {
             display_modes: None,
             modern_tags: false,
             fused_bp: false,
+            legacy_dispatch_with_bp76: false,
             legacy_graph_extensions: false,
             legacy_utf8_strings: false,
         };
@@ -950,6 +1041,7 @@ mod tests {
         match caps.version.engine {
             Some([1,685,3,0] | [1,686,4,0] | [1,687,0,0]) => assert!(caps.fused_bp),
             Some([1,653,3,0] | [1,69,0,0]) => assert!(!caps.fused_bp),
+            Some([1,663,3,0]) => assert!(caps.legacy_dispatch_with_bp76 && !caps.fused_bp),
             _ => (),
         }
     }

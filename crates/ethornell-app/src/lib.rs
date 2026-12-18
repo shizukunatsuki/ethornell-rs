@@ -339,22 +339,37 @@ fn resolve_native_profile(
     script: &str,
     bootstrap: &[u8],
 ) -> Result<NativeProfileResolution> {
+    use script_api_profile::DispatchEvidence;
+
     let resource_profile = resource_native_profile(manager, bootstrap);
     let mut resolution = NativeProfileResolution {
         profile: resource_profile.unwrap_or_default(),
         pending_api_profile: None,
         missing_layout: None,
     };
-    let unavailable = match native_profile::apply(manager, &mut resolution.profile)? {
-        native_profile::ProfileInspection::Confirmed => return Ok(resolution),
-        native_profile::ProfileInspection::Unavailable(error) => error,
-    };
+    let (dispatch, legacy, unavailable) =
+        match native_profile::apply(manager, &mut resolution.profile)? {
+            native_profile::ProfileInspection::Confirmed => return Ok(resolution),
+            native_profile::ProfileInspection::LegacyDispatch(legacy) => (
+                DispatchEvidence::Unfused,
+                Some(legacy),
+                Some(EthornellError::UnsupportedFormat(
+                    "unrecognized BP native call ABI".into(),
+                )),
+            ),
+            native_profile::ProfileInspection::Unavailable(error) => {
+                (DispatchEvidence::Unknown, None, error)
+            }
+        };
     if resource_profile.is_some() {
+        if let Some(legacy) = legacy {
+            legacy.apply(&mut resolution.profile);
+        }
         return Ok(resolution);
     }
-    let fallback = match script_api_profile::configured(manager, script, bootstrap)? {
+    let fallback = match script_api_profile::configured(manager, script, bootstrap, dispatch)? {
         Some(selected) => Some((selected, None)),
-        None => match script_api_profile::detect(manager, script, bootstrap) {
+        None => match script_api_profile::detect(manager, script, bootstrap, dispatch) {
             Ok(selected) => selected,
             Err(error) => {
                 tracing::warn!(%error, "could not analyze BP modules for API set selection");
@@ -367,6 +382,9 @@ fn resolve_native_profile(
             resolution.profile.archive_enumeration_success_status;
         selected.known_getchar_layout = resolution.profile.known_getchar_layout;
         selected.display_modes = resolution.profile.display_modes;
+        if let Some(legacy) = legacy {
+            legacy.apply(&mut selected);
+        }
         resolution.profile = selected;
         resolution.pending_api_profile = pending;
         return Ok(resolution);
@@ -9940,9 +9958,6 @@ impl RuntimeTraceApi {
             return false;
         }
         let key = layer.key.as_str();
-        if self.title_ui_departed && is_title_layer(key) {
-            return false;
-        }
         // Only the portable fallback controls are governed by the synthetic
         // message-control state machine.  Native DCIPIcon child Sprites can use
         // the same SGMsgWnd000xxx resources, and key-name matching must never
@@ -10682,9 +10697,8 @@ impl RuntimeEngine {
         })
     }
 
-    /// Sys80:6B status 5: sub_48D480 leaves its main loop and initializes the
-    /// engine again from the selected bootstrap. A fresh engine over the new
-    /// root replaces this one; on failure the old (halted) engine stays.
+    /// Rebuild the engine from the selected bootstrap. On failure the old
+    /// (halted) engine stays.
     fn take_restart(&mut self) -> Option<Self> {
         let (root, archive, file) = self.api.native_system.bootstrap_request.take()?;
         let native_root = match root {
@@ -10699,8 +10713,13 @@ impl RuntimeEngine {
             }
             None => self.api.native_root.clone(),
         };
-        let manager = match self.encoding.open_game(&native_root).and_then(|manager|
-            manager.for_native_bootstrap(self.api.manager.archive_language())) {
+        let manager = file_policy::active()
+            .map_or_else(
+                || self.encoding.open_game(&native_root),
+                |policy| policy.open_manager_with_encoding(self.encoding.system()),
+            )
+            .and_then(|manager| manager.for_native_bootstrap(self.api.manager.archive_language()));
+        let manager = match manager {
             Ok(manager) => manager,
             Err(err) => {
                 tracing::warn!(%err, root = %native_root.display(), "bootstrap root unusable");
@@ -10726,6 +10745,21 @@ impl RuntimeEngine {
         ).map_err(|error| tracing::warn!(%error, "bootstrap native profile rejected")).ok()?;
         if self.api.host_realtime_clock {
             engine.use_host_clock();
+        }
+        // The platform surface and its cached textures outlive the VM.
+        engine.api.window_surface_width = self.api.window_surface_width;
+        engine.api.window_surface_height = self.api.window_surface_height;
+        engine.api.desktop_display_size = self.api.desktop_display_size;
+        engine.api.display_adapter_description = std::mem::take(&mut self.api.display_adapter_description);
+        engine.api.next_graph_image_revision = self.api.next_graph_image_revision;
+        #[cfg(all(target_os = "macos", feature = "desktop-window"))]
+        {
+            engine.api.presentation_requested = true;
+        }
+        if self.api.host.enabled {
+            engine.api.configure_host_mode(self.api.host.input_trace);
+            engine.api.host = std::mem::take(&mut self.api.host);
+            engine.api.host.discard_requests_for_previous_vm();
         }
         tracing::info!(
             archive,
@@ -11897,6 +11931,42 @@ mod input_tests {
             }),
             "loading SGTitle resources alone must not present the legacy fully-opaque title composite"
         );
+    }
+
+    #[test]
+    fn title_sprite_rebuilt_after_departure_follows_native_visibility() {
+        let manager =
+            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        let key = "sysgrp.arc:SGTitle000100";
+        let bitmap = 2052;
+        api.store_graph_image(
+            key.to_string(),
+            DecodedImage {
+                width: 1,
+                height: 1,
+                rgba: vec![255; 4],
+            },
+        );
+        api.graph_resources
+            .insert(bitmap, RuntimeGraphResource::whole(key.to_string()));
+        let Value::Int(sprite) = call_graph(&mut api, 0x90, 0x50, &mut Vec::new()).unwrap() else {
+            panic!("sprite creation did not return a handle");
+        };
+        let configure = [sprite, 0, 0, bitmap, 1, 0, 100].map(Value::Int);
+        let visible =
+            |api: &super::RuntimeTraceApi| api.graph_draw_items().iter().any(|item| item.key == key);
+        call_graph(&mut api, 0x90, 0x56, &mut configure.to_vec()).unwrap();
+        call_graph(&mut api, 0x90, 0x54, &mut vec![Value::Int(sprite), Value::Int(1)]).unwrap();
+        assert!(visible(&api));
+
+        api.depart_title_ui_for_scenario("scrmain._bp");
+        assert!(!visible(&api));
+        call_graph(&mut api, 0x90, 0x56, &mut configure.to_vec()).unwrap();
+        assert!(visible(&api));
+
+        call_graph(&mut api, 0x90, 0x54, &mut vec![Value::Int(sprite), Value::Int(0)]).unwrap();
+        assert!(!visible(&api));
     }
 
     #[test]
@@ -15323,6 +15393,30 @@ mod input_tests {
         // Renderer compatibility must not mutate the native work bitmap: its
         // high byte remains available to target software bitmap operations.
         assert_eq!(api.graph_bitmap_image(bitmap).unwrap().rgba[3], 0);
+    }
+
+    #[test]
+    fn graph90_58_modern_leaves_mismatched_bitmap_transitions_unconfigured() {
+        let manager =
+            ethornell_archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = super::RuntimeTraceApi::new(manager);
+        api.bitmap_dimensions.insert(501, (1920, 1440));
+        api.bitmap_dimensions.insert(502, (1920, 1080));
+
+        let mut create = Vec::new();
+        let Value::Int(sprite) = call_graph(&mut api, 0x90, 0x50, &mut create).unwrap() else {
+            panic!("expected sprite handle");
+        };
+        let args = [sprite, 0, 0, 501, 502, 256, 0, 2192, 1].map(Value::Int);
+        assert!(call_graph(&mut api, 0x90, 0x58, &mut args.to_vec()).is_err());
+
+        api.bp_profile = ethornell_vm::NativeAbiProfile::Modern;
+        assert_eq!(
+            call_graph(&mut api, 0x90, 0x58, &mut args.to_vec()).unwrap(),
+            Value::None
+        );
+        assert!(!api.graph_transition_nodes.contains_key(&sprite));
+        assert!(!api.graph_layers.contains_key(&sprite));
     }
 
     #[test]
@@ -23825,7 +23919,7 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
                     }
                     return Ok(Some(self.host.request_retry(text(2), file)));
                 }
-                if (g == 0x80 && matches!(id, 0x3B | 0x3F | 0xE1 | 0xF0..=0xFC))
+                if (g == 0x80 && matches!(id, 0x3B | 0x3F | 0xF0..=0xFC))
                     || (g == 0x81 && matches!(id, 0x20 | 0x22..=0x26 | 0x38 | 0x3A | 0x3B))
                     || (g == 0xB0 && id == 0xF0)
                 {
@@ -24985,10 +25079,24 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
         working_directory: &str,
         command_line: &str,
         error_message: Option<&str>,
-    ) {
+    ) -> ethornell_vm::VmResult<()> {
+        if let Some(executable) = self.primary_resource_root().and_then(|root| {
+            native_system::same_game_restart_executable(&root, working_directory, command_line)
+        }) && native_profile::is_runtime_executable(&self.native_root, &executable)
+        {
+            self.select_bootstrap(None, "system.arc", "ipl._bp");
+            tracing::info!(executable, "Restarting game in the portable runtime");
+            return Ok(());
+        }
         if file_policy::restricted() {
-            self.host.unsupported("process restart");
-            return;
+            tracing::debug!(
+                working_directory,
+                command_line,
+                "Rejected external process restart"
+            );
+            return Err(ethornell_vm::VmError::Runtime(
+                "external process restart unavailable in host mode".into(),
+            ));
         }
         self.native_system.restart = Some((
             working_directory.to_owned(),
@@ -25001,6 +25109,7 @@ impl ethornell_vm::SysApi for RuntimeTraceApi {
             error_message,
             "ScheduleRestart"
         );
+        Ok(())
     }
 
     fn shell_open(&mut self, target: &str) -> bool {
