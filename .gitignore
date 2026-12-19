@@ -26,6 +26,10 @@ rustc-ice-*.txt
 out/
 reverse/
 testcase/
+test-games/
+AGENTS.md
+UserData/
+*.app
 pack_source.sh
 docs/
 
